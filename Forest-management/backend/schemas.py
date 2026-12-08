@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 # ---------- Enums as Literals (matching frontend) ----------
 Role = Literal[
-    "CITIZEN", "FIREFIGHTER", "FOREST_OFFICIAL",
+    "CITIZEN", "SECURITY", "FIREFIGHTER", "FOREST_OFFICIAL",
     "EMERGENCY_OPERATOR", "DISASTER_MANAGER", "ADMIN", "OBSERVER",
 ]
 
@@ -104,6 +104,8 @@ class Incident(BaseModel):
     timeline: List[TimelineEntry]
     checklist: List[ChecklistItem]
     notes: List[IncidentNote] = []
+    context: List[Dict[str, Any]] = []
+    habitation: Optional[Dict[str, Any]] = None
     acknowledged_by: Optional[str] = None
     assigned_to: Optional[str] = None
     ai_summary: Optional[str] = None
@@ -127,6 +129,8 @@ class Alert(BaseModel):
     body: str
     actions: List[str]
     created_at: str
+    context_summary: Optional[str] = None
+    habitation_info: Optional[Dict[str, Any]] = None
 
 
 # ---------- Audit ----------
@@ -175,3 +179,21 @@ class ConfigResponse(BaseModel):
     notification_mode: str
     persistence_seconds: float
     correlation_radius_m: float
+
+
+class SpreadPredictRequest(BaseModel):
+    lat: float = 18.5204
+    lon: float = 73.8567
+    temperature_c: Optional[float] = None
+    relative_humidity_pct: Optional[float] = None
+    wind_speed_kmh: Optional[float] = None
+    wind_direction_deg: Optional[float] = None
+    fuel_moisture_pct: Optional[float] = None
+    soil_moisture_pct: Optional[float] = None
+    slope_deg: float = 12.0
+    ndvi: float = 0.62
+    canopy_cover_pct: float = 60.0
+    fuel_type_id: int = 2
+    firms_frp_mw: float = 55.0
+    use_live_weather: bool = False
+    horizons_hours: List[int] = [1, 3, 6, 10]

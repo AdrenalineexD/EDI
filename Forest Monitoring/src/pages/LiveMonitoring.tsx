@@ -3,8 +3,10 @@ import GlassCard from '../components/GlassCard';
 import { useDashboard } from '../context/DashboardContext';
 import {
   Camera, CameraOff, Play, Square, Activity, AlertTriangle,
-  Flame, Wind, Trees, RefreshCw, ChevronDown, ShieldAlert, Eye
+  Flame, Wind, Trees, RefreshCw, ChevronDown, ShieldAlert, Eye, Cpu, Users
 } from 'lucide-react';
+import { DetectionOverlay } from '../components/DetectionOverlay';
+import type { BEDetection, HabitationInfo } from '../types/backend';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -138,6 +140,13 @@ export const LiveMonitoring: React.FC = () => {
 
   const [events, setEvents] = useState<EventEntry[]>([]);
   const [fps, setFps] = useState(0);
+  const [aiMode, setAiMode] = useState(true);
+  const [aiDetections, setAiDetections] = useState<BEDetection[]>([]);
+  const [habitationInfo, setHabitationInfo] = useState<HabitationInfo | null>(null);
+  const [frameDims, setFrameDims] = useState({ w: 640, h: 480 });
+  const lastBackendCallRef = useRef<number>(0);
+  const aiModeRef = useRef<boolean>(true);
+  useEffect(() => { aiModeRef.current = aiMode; }, [aiMode]);
 
   // ── Load available cameras ──────────────────────────────────────────────────
   useEffect(() => {
@@ -203,6 +212,45 @@ export const LiveMonitoring: React.FC = () => {
               const e: EventEntry = { id: crypto.randomUUID(), ts: now(), label: 'SMOKE PATTERN', detail: `Grey-channel density ${smoke.toFixed(0)}% — possible plume.`, severity: 'high' };
               return [e, ...prev].slice(0, 20);
             });
+          }
+
+          // Periodic real SAINet v11.1 + YOLOv8n inference via /api/frame
+          const nowMs = performance.now();
+          if (aiModeRef.current && nowMs - lastBackendCallRef.current > 2000) {
+            lastBackendCallRef.current = nowMs;
+            setFrameDims({ w, h });
+            canvas.toBlob(async (blob) => {
+              if (!blob) return;
+              try {
+                const fd = new FormData();
+                fd.append('file', blob, 'live_frame.jpg');
+                fd.append('lat', '19.0760');
+                fd.append('lon', '72.8777');
+                fd.append('source_id', 'LIVE-CAM-01');
+                const resp = await fetch('/api/frame', { method: 'POST', body: fd });
+                if (resp.ok) {
+                  const res = await resp.json();
+                  setAiDetections(res.detections || []);
+                  if (res.habitation) setHabitationInfo(res.habitation);
+                  if (res.observations?.length > 0) {
+                    const habNote = res.habitation?.is_habitated_zone
+                      ? ` [HABITATED PRIORITY: ${res.habitation.reasons?.join(', ')}]`
+                      : '';
+                    const e: EventEntry = {
+                      id: crypto.randomUUID(),
+                      ts: now(),
+                      label: `SAINet: ${res.observations[0].class.toUpperCase()}`,
+                      detail: `Conf ${(res.observations[0].confidence * 100).toFixed(0)}%${habNote}`,
+                      severity: res.habitation?.is_habitated_zone ? 'critical' : 'high',
+                    };
+                    setEvents(prev => [e, ...prev].slice(0, 20));
+                    if (res.habitation?.is_habitated_zone) {
+                      addToast(`[HABITATED ZONE] ${res.observations[0].class.toUpperCase()} + context detected! Priority alerts sent.`, 'error');
+                    }
+                  }
+                }
+              } catch { /* backend offline */ }
+            }, 'image/jpeg', 0.8);
           }
         }
 
@@ -308,6 +356,18 @@ export const LiveMonitoring: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-2">
+          <button
+            onClick={() => setAiMode(v => !v)}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded border text-[10px] font-mono font-bold transition-all ${
+              aiMode
+                ? 'bg-forest-950/60 border-forest-600 text-forest-300'
+                : 'bg-charcoal-900 border-charcoal-700 text-charcoal-400'
+            }`}
+          >
+            <Cpu className="w-3 h-3" />
+            <span>{aiMode ? 'SAINet + YOLOv8n: ON' : 'SAINet + YOLOv8n: OFF'}</span>
+          </button>
+
           {/* Risk badge */}
           <div className={`flex items-center space-x-1.5 px-3 py-1.5 rounded border text-[10px] font-mono font-bold
             ${isActive
@@ -343,6 +403,17 @@ export const LiveMonitoring: React.FC = () => {
               muted
               playsInline
             />
+
+            {/* SAINet + YOLOv8n Bounding Box Overlay */}
+            {isActive && aiDetections.length > 0 && (
+              <DetectionOverlay
+                detections={aiDetections}
+                width="100%"
+                height="100%"
+                sourceWidth={frameDims.w}
+                sourceHeight={frameDims.h}
+              />
+            )}
 
             {/* Scanline overlay */}
             <div className="absolute inset-0 opacity-10 pointer-events-none bg-[linear-gradient(rgba(0,0,0,0)_50%,rgba(0,0,0,0.3)_50%)] bg-[size:100%_4px]" />
@@ -568,6 +639,21 @@ export const LiveMonitoring: React.FC = () => {
               <p className="text-[10px] text-charcoal-600 font-mono text-center mt-3 pt-2 border-t border-charcoal-800/30">
                 Start the camera to see live readings
               </p>
+            )}
+            {habitationInfo && (
+              <div className={`mt-3 p-2 rounded border text-[10px] font-mono ${
+                habitationInfo.is_habitated_zone
+                  ? 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                  : 'bg-charcoal-950 border-charcoal-800 text-charcoal-400'
+              }`}>
+                <div className="flex items-center justify-between font-bold">
+                  <span className="flex items-center gap-1"><Users className="w-3 h-3" />{habitationInfo.is_habitated_zone ? 'HABITATED PRIORITY' : 'WILDLAND'}</span>
+                  <span>{habitationInfo.habitation_score.toFixed(2)}</span>
+                </div>
+                <p className="mt-1 text-[9px] text-charcoal-300">
+                  YOLOv8n: {habitationInfo.vision_summary.humans}H · {habitationInfo.vision_summary.vehicles}V · {habitationInfo.vision_summary.domestic_animals + habitationInfo.vision_summary.wildlife}A
+                </p>
+              </div>
             )}
           </GlassCard>
 

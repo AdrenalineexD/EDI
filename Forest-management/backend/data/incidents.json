@@ -1561,5 +1561,144 @@
     "acknowledged_by": null,
     "assigned_to": null,
     "ai_summary": null
+  },
+  {
+    "id": "WF-2026-00009",
+    "created_at": "2026-12-07T19:02:28.856323+00:00",
+    "updated_at": "2026-12-07T19:02:28.856409+00:00",
+    "state": "CREATED",
+    "severity": 4,
+    "severity_label": "VERIFIED_INCIDENT",
+    "location": {
+      "lat": 19.076,
+      "lon": 72.8777
+    },
+    "primary_class": "fire",
+    "confidence": 0.9206,
+    "persistence": {
+      "persistent": false,
+      "duration": 0.0,
+      "count": 2
+    },
+    "sources": [
+      {
+        "detection_id": "7de16c4c-7243-4872-a6ea-d5e53c74ac99",
+        "source_id": "LIVE-CAM-01",
+        "class": "fire",
+        "confidence": 0.9206,
+        "ts": "2026-12-07T19:02:28.856251+00:00",
+        "relation": "primary"
+      }
+    ],
+    "timeline": [
+      {
+        "ts": "2026-12-07T19:02:28.856251+00:00",
+        "event": "incident_created",
+        "detail": "fire from LIVE-CAM-01"
+      }
+    ],
+    "checklist": [
+      {
+        "key": "detection_reviewed",
+        "label": "Detection reviewed",
+        "done": false
+      },
+      {
+        "key": "location_verified",
+        "label": "Location verified",
+        "done": false
+      },
+      {
+        "key": "source_camera_checked",
+        "label": "Source camera checked",
+        "done": false
+      },
+      {
+        "key": "additional_sources",
+        "label": "Additional sources checked",
+        "done": false
+      },
+      {
+        "key": "personnel_notified",
+        "label": "Appropriate personnel notified",
+        "done": false
+      },
+      {
+        "key": "incident_acknowledged",
+        "label": "Incident acknowledged",
+        "done": false
+      },
+      {
+        "key": "procedure_reviewed",
+        "label": "Official procedure reviewed",
+        "done": false
+      },
+      {
+        "key": "response_assigned",
+        "label": "Response assigned",
+        "done": false
+      },
+      {
+        "key": "situation_updated",
+        "label": "Situation updated",
+        "done": false
+      },
+      {
+        "key": "incident_resolved",
+        "label": "Incident resolved",
+        "done": false
+      }
+    ],
+    "notes": [],
+    "context": [
+      {
+        "class": "person",
+        "confidence": 0.9005,
+        "bbox": [
+          592.888427734375,
+          147.3446044921875,
+          991.9287109375,
+          711.9669189453125
+        ],
+        "source": "context",
+        "id": "da84bf7b-6aaa-48b1-8c82-36bbae3039ce",
+        "ts": "2026-12-07T19:02:28.856168+00:00",
+        "source_id": "LIVE-CAM-01",
+        "location": {
+          "lat": 19.076,
+          "lon": 72.8777
+        }
+      }
+    ],
+    "habitation": {
+      "is_habitated_zone": true,
+      "habitation_score": 0.782,
+      "priority_tier": "CRITICAL_HABITATED",
+      "priority_boosted": true,
+      "severity_floor": 4,
+      "nearest_zone": "Sector-4 Forest Ranger Camp & Highway Link",
+      "nearest_zone_id": "HZ-SIM-01",
+      "nearest_zone_type": "RANGER_BASE_AND_ROAD",
+      "nearest_zone_distance_m": 0.0,
+      "estimated_population_at_risk": 850,
+      "vision_summary": {
+        "counts": {
+          "person": 1
+        },
+        "humans": 1,
+        "vehicles": 0,
+        "domestic_animals": 0,
+        "wildlife": 0,
+        "items": 0,
+        "total_context": 1
+      },
+      "reasons": [
+        "1 human(s) detected by YOLOv8n",
+        "Inside Sector-4 Forest Ranger Camp & Highway Link (0m, pop ~850)"
+      ]
+    },
+    "acknowledged_by": null,
+    "assigned_to": null,
+    "ai_summary": null
   }
 ]

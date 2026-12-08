@@ -14,6 +14,7 @@ import Analytics from './pages/Analytics';
 import Reports from './pages/Reports';
 import Settings from './pages/Settings';
 import { CommandCenter } from './pages/CommandCenter';
+import WildfireSpread from './pages/WildfireSpread';
 
 function App() {
   return (
@@ -37,6 +38,7 @@ function App() {
             <Route path="settings" element={<Settings />} />
             {/* NEW: Real-time command center backed by Forest-management backend */}
             <Route path="command-center" element={<CommandCenter />} />
+            <Route path="spread-propagation" element={<WildfireSpread />} />
           </Route>
         </Routes>
       </BrowserRouter>

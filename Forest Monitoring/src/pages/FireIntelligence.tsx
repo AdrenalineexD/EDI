@@ -5,7 +5,8 @@ import ChartCard from '../components/ChartCard';
 import StatusBadge from '../components/StatusBadge';
 import { AreaChart, Area, XAxis, YAxis, Tooltip, Legend, CartesianGrid, ResponsiveContainer } from 'recharts';
 import { fireRiskTrend } from '../data/analytics';
-import { Flame, Wind, Thermometer, Droplets, CloudRain, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { Flame, Wind, Thermometer, Droplets, CloudRain, AlertTriangle, ShieldAlert, ArrowRight } from 'lucide-react';
+import { Link } from 'react-router-dom';
 
 export const FireIntelligence: React.FC = () => {
   const { fires, environmentalStats } = useDashboard();
@@ -197,9 +198,12 @@ export const FireIntelligence: React.FC = () => {
             </p>
           </div>
 
-          <div className="mt-4 pt-3.5 border-t border-charcoal-850 flex justify-between items-center font-mono text-[9px] text-charcoal-500 select-none">
-            <span>MODEL NOT CONNECTED — DEMO DATA</span>
-            <span>ACCURACY PROFILE: 88.4%</span>
+          <div className="mt-4 pt-3.5 border-t border-charcoal-850 flex justify-between items-center font-mono text-[9px] text-charcoal-500">
+            <span>H-AETHER-CA (RF + XGBoost)</span>
+            <Link to="/spread-propagation" className="text-amber-400 hover:text-amber-300 font-bold flex items-center space-x-1">
+              <span>Open 1h / 3h / 6h / 10h Simulator</span>
+              <ArrowRight className="w-3 h-3" />
+            </Link>
           </div>
         </GlassCard>
 

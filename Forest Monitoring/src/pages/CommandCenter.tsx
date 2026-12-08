@@ -3,15 +3,14 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Activity, Wifi, WifiOff, AlertTriangle, CheckCircle2, Clock,
   MapPin, Crosshair, Flame, Wind, Eye, Send, RefreshCw, Zap,
-  Shield, ChevronRight, Circle, Radio
+  Shield, ChevronRight, Circle, Radio, Upload, Users
 } from 'lucide-react';
 import type {
-  Incident, BEDetection, BEAlert, AuditEntry, WSMessage, SeverityLevel
+  Incident, BEDetection, BEAlert, AuditEntry, WSMessage, SeverityLevel, HabitationInfo
 } from '../types/backend';
 import { DetectionOverlay } from '../components/DetectionOverlay';
 
 const WS_URL = '/ws';
-const API_URL = 'http://localhost:8000';
 
 const SEV_COLORS: Record<SeverityLevel, string> = {
   0: '#3a3f4b', 1: '#4b6b8a', 2: '#c9a227',
@@ -81,6 +80,11 @@ function IncidentCard({ incident, onSelect }: { incident: Incident; onSelect: ()
           <span className="uppercase font-mono">{incident.state}</span>
           <span>·</span>
           <span>{(incident.confidence * 100).toFixed(0)}% conf</span>
+          {incident.habitation?.is_habitated_zone && (
+            <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-700/60 text-rose-300 font-bold text-[8px]">
+              HABITATED
+            </span>
+          )}
         </div>
         <ChevronRight className="w-3 h-3 text-charcoal-600 group-hover:text-charcoal-400 transition-colors" />
       </div>
@@ -117,6 +121,26 @@ function IncidentDetail({ incident, onClose }: { incident: Incident; onClose: ()
           <span className="text-charcoal-500">Location: </span>
           {incident.location.lat.toFixed(5)}, {incident.location.lon.toFixed(5)}
         </div>
+        {incident.habitation && (
+          <div className={`p-2 rounded border text-[10px] font-mono space-y-1 ${
+            incident.habitation.is_habitated_zone
+              ? 'bg-rose-950/40 border-rose-800/60 text-rose-200'
+              : 'bg-charcoal-900/60 border-charcoal-800 text-charcoal-300'
+          }`}>
+            <div className="flex items-center justify-between font-bold">
+              <span>{incident.habitation.is_habitated_zone ? '⚠ HABITATED ZONE PRIORITY' : 'WILDLAND SECTOR'}</span>
+              <span>Score: {incident.habitation.habitation_score.toFixed(2)}</span>
+            </div>
+            {incident.habitation.nearest_zone && (
+              <div className="text-charcoal-300">
+                Zone: {incident.habitation.nearest_zone} ({incident.habitation.nearest_zone_distance_m}m)
+              </div>
+            )}
+            {incident.habitation.reasons?.length > 0 && (
+              <div className="text-amber-300">{incident.habitation.reasons.join(' · ')}</div>
+            )}
+          </div>
+        )}
         {incident.ai_summary && (
           <div className="mt-2 p-2 bg-forest-950/40 border border-forest-800/30 rounded text-[10px] text-emerald-300 leading-relaxed">
             <span className="text-emerald-500 font-bold">AI SUMMARY: </span>{incident.ai_summary}
@@ -252,6 +276,11 @@ export const CommandCenter: React.FC = () => {
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [simulationLoading, setSimulationLoading] = useState(false);
+  const [frameLoading, setFrameLoading] = useState(false);
+  const [framePreview, setFramePreview] = useState<string | null>(null);
+  const [frameHabitation, setFrameHabitation] = useState<HabitationInfo | null>(null);
+  const [zonePreset, setZonePreset] = useState<'habitated' | 'wildland'>('habitated');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -304,9 +333,34 @@ export const CommandCenter: React.FC = () => {
   const runSimulation = async () => {
     setSimulationLoading(true);
     try {
-      await fetch(`${API_URL}/simulate`, { method: 'POST' });
+      await fetch('/api/simulation/start', { method: 'POST' });
     } catch { /* backend may not be running */ }
     setTimeout(() => setSimulationLoading(false), 2000);
+  };
+
+  const handleFrameUpload = async (file: File) => {
+    setFrameLoading(true);
+    setFramePreview(URL.createObjectURL(file));
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (zonePreset === 'habitated') {
+        fd.append('lat', '19.0760');
+        fd.append('lon', '72.8777');
+        fd.append('source_id', 'CAM-HABITATED-01');
+      } else {
+        fd.append('lat', '21.3500');
+        fd.append('lon', '77.4500');
+        fd.append('source_id', 'CAM-WILDLAND-09');
+      }
+      const resp = await fetch('/api/frame', { method: 'POST', body: fd });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.detections) setDetections((prev) => dedupeById([...data.detections, ...prev]).slice(0, 200));
+        if (data.habitation) setFrameHabitation(data.habitation);
+      }
+    } catch { /* ignore */ }
+    setFrameLoading(false);
   };
 
   const activeIncidents = incidents.filter(
@@ -323,11 +377,37 @@ export const CommandCenter: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-white">Wildfire Command Center</h1>
           <p className="text-xs text-charcoal-400 mt-1 font-mono">
-            Real-time AI detection pipeline · SAINet v11.1 + YOLOv8n
+            Wildfire &amp; Smoke Detector (SAINet v11.1) · Habitation Context Detector (YOLOv8n)
           </p>
         </div>
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           <ConnectionStatus connected={connected} />
+          <select
+            value={zonePreset}
+            onChange={(e) => setZonePreset(e.target.value as 'habitated' | 'wildland')}
+            className="bg-charcoal-900 border border-charcoal-700 rounded px-2.5 py-1.5 text-xs font-mono text-charcoal-200"
+          >
+            <option value="habitated">Zone: Habitated Sector (19.076, 72.878)</option>
+            <option value="wildland">Zone: Deep Wildland (21.350, 77.450)</option>
+          </select>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleFrameUpload(f);
+            }}
+          />
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            disabled={frameLoading}
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded border border-sky-700/70 bg-sky-950/40 text-sky-300 text-xs font-mono hover:border-sky-500 hover:text-white transition-all disabled:opacity-50"
+          >
+            <Upload className={`w-3.5 h-3.5 ${frameLoading ? 'animate-spin' : ''}`} />
+            <span>{frameLoading ? 'Inferring…' : 'Test Frame (SAINet+YOLO)'}</span>
+          </button>
           <button
             onClick={runSimulation}
             disabled={simulationLoading}
@@ -413,19 +493,36 @@ export const CommandCenter: React.FC = () => {
                 </div>
                 {/* Detection Overlay Demo */}
                 <div className="relative bg-charcoal-950 rounded border border-charcoal-800 overflow-hidden" style={{ height: 200 }}>
-                  <div className="absolute inset-0 flex items-center justify-center">
-                    <div className="text-[10px] text-charcoal-700 font-mono">
-                      {detections.length > 0 ? 'DETECTION FRAME BUFFER' : 'AWAITING FRAMES FROM BACKEND'}
+                  {framePreview ? (
+                    <img src={framePreview} alt="Inference Frame" className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <div className="text-[10px] text-charcoal-700 font-mono">
+                        {detections.length > 0 ? 'DETECTION FRAME BUFFER' : 'AWAITING FRAMES FROM BACKEND'}
+                      </div>
                     </div>
-                  </div>
+                  )}
                   <DetectionOverlay
-                    detections={detections.slice(0, 5)}
+                    detections={detections.slice(0, 8)}
                     width="100%"
                     height="200px"
                     sourceWidth={640}
                     sourceHeight={480}
                   />
                 </div>
+                {frameHabitation && (
+                  <div className={`p-2 rounded border text-[10px] font-mono flex items-center justify-between ${
+                    frameHabitation.is_habitated_zone
+                      ? 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                      : 'bg-charcoal-950 border-charcoal-800 text-charcoal-400'
+                  }`}>
+                    <span className="flex items-center space-x-1.5">
+                      <Users className="w-3 h-3" />
+                      <span>{frameHabitation.is_habitated_zone ? 'HABITATED PRIORITY' : 'WILDLAND'} · Score {frameHabitation.habitation_score.toFixed(2)}</span>
+                    </span>
+                    <span>{frameHabitation.vision_summary.humans}H / {frameHabitation.vision_summary.vehicles}V / {frameHabitation.vision_summary.domestic_animals + frameHabitation.vision_summary.wildlife}A</span>
+                  </div>
+                )}
                 <DetectionFeed detections={detections} />
               </motion.div>
             )}

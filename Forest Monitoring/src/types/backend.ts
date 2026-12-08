@@ -14,6 +14,7 @@ export type ActiveTab =
 
 export type Role =
   | 'CITIZEN'
+  | 'SECURITY'
   | 'FIREFIGHTER'
   | 'FOREST_OFFICIAL'
   | 'EMERGENCY_OPERATOR'
@@ -57,11 +58,35 @@ export interface BEDetection {
   ts: string;
   source_id: string;
   source_type?: 'camera' | 'user' | 'sensor';
+  source?: 'sainet' | 'context';
   class: DetectionClass;
   confidence: number;
   location: GeoPoint;
   bbox?: number[] | null;
   note?: string | null;
+}
+
+export interface HabitationInfo {
+  is_habitated_zone: boolean;
+  habitation_score: number;
+  priority_tier: string;
+  priority_boosted: boolean;
+  severity_floor: number;
+  nearest_zone: string | null;
+  nearest_zone_id: string | null;
+  nearest_zone_type: string | null;
+  nearest_zone_distance_m: number | null;
+  estimated_population_at_risk: number;
+  vision_summary: {
+    counts: Record<string, number>;
+    humans: number;
+    vehicles: number;
+    domestic_animals: number;
+    wildlife: number;
+    items: number;
+    total_context: number;
+  };
+  reasons: string[];
 }
 
 export interface IncidentSource {
@@ -112,6 +137,8 @@ export interface Incident {
   timeline: TimelineEntry[];
   checklist: ChecklistItem[];
   notes: IncidentNote[];
+  context?: BEDetection[];
+  habitation?: HabitationInfo | null;
   acknowledged_by: string | null;
   assigned_to: string | null;
   ai_summary: string | null;
@@ -134,6 +161,8 @@ export interface BEAlert {
   body: string;
   actions: string[];
   created_at: string;
+  context_summary?: string | null;
+  habitation_info?: HabitationInfo | null;
 }
 
 export interface AuditEntry {

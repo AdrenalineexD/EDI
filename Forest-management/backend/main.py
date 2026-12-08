@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -33,15 +34,36 @@ from fastapi.responses import JSONResponse
 from schemas import (
     Alert, AuditEntry, ChecklistItem, ConfigResponse, Detection,
     GeoPoint, Incident, IncidentActionRequest, IncidentNote,
-    IncidentSource, PersistenceInfo, Recipient, TestAlertRequest,
-    TimelineEntry, UserReportRequest,
+    IncidentSource, PersistenceInfo, Recipient, SpreadPredictRequest,
+    TestAlertRequest, TimelineEntry, UserReportRequest,
 )
+from model_registry import (
+    CONTEXT_DETECTOR_WEIGHTS as YOLO_WEIGHTS,
+    DATA_DIR,
+    WILDFIRE_DETECTOR_WEIGHTS as SAINET_WEIGHTS,
+    get_model_catalog_status,
+)
+from services.habitation_service import (
+    HABITATED_ZONES,
+    assess_habitation,
+    format_context_line,
+)
+from routers.deforestation_router import (
+    init_deforestation_model,
+    router as deforestation_router,
+)
+from services.spread_service import (
+    SPREAD_MODELS,
+    fetch_live_weather,
+    fetch_nasa_firms,
+    simulate_spread_propagation,
+)
+from ml.train_spread_models import train_and_save
 
 # ---------- Paths ----------
-BASE = Path(__file__).parent
-DETECTIONS_FILE = BASE / "detections.json"
-INCIDENTS_FILE = BASE / "incidents.json"
-SAINET_WEIGHTS = BASE / "model" / "SAINet_v11.1.pt"
+BASE = Path(__file__).resolve().parent
+DETECTIONS_FILE = DATA_DIR / "detections.json"
+INCIDENTS_FILE = DATA_DIR / "incidents.json"
 
 # ---------- Config ----------
 CONFIG = {
@@ -82,7 +104,7 @@ SEVERITY: Dict[int, str] = {
 
 PRIORITY: Dict[str, int] = {"INFO": 0, "WARNING": 1, "HIGH": 2, "CRITICAL": 3}
 
-ROLES = ["CITIZEN", "FIREFIGHTER", "FOREST_OFFICIAL",
+ROLES = ["CITIZEN", "SECURITY", "FIREFIGHTER", "FOREST_OFFICIAL",
          "EMERGENCY_OPERATOR", "DISASTER_MANAGER", "ADMIN", "OBSERVER"]
 
 
@@ -255,9 +277,10 @@ class Detector:
         # --- YOLOv8n (context) ---
         try:
             from ultralytics import YOLO
-            self.ctx_model = YOLO("yolov8n.pt")
+            yolo_src = str(YOLO_WEIGHTS) if YOLO_WEIGHTS.exists() else "yolov8n.pt"
+            self.ctx_model = YOLO(yolo_src)
             self.ctx_names = self.ctx_model.names
-            print(f"[Context] Loaded YOLOv8n. {len(self.ctx_names)} classes.")
+            print(f"[Context] Loaded YOLOv8n from {yolo_src}. {len(self.ctx_names)} classes.")
         except Exception as e:
             print(f"[Context] Model unavailable: {e}")
 
@@ -515,13 +538,19 @@ class IncidentEngine:
             "checklist": self._default_checklist(),
             "notes": [],
             "context": context or [],
+            "habitation": assess_habitation(
+                obs["location"]["lat"], obs["location"]["lon"], context or []
+            ),
             "acknowledged_by": None,
             "assigned_to": None,
             "ai_summary": None,
         }
+        self.recompute_severity(inc)
         STATE.incidents.append(inc)
         STATE.audit_log("incident_created", incident_id=inc["id"],
-                        context_count=len(context or []))
+                        context_count=len(context or []),
+                        habitated=inc["habitation"]["is_habitated_zone"],
+                        habitation_score=inc["habitation"]["habitation_score"])
         return inc
 
     def _attach(self, inc: Dict[str, Any], obs: Dict[str, Any]):
@@ -574,6 +603,10 @@ class IncidentEngine:
         distinct_sources = len({s["source_id"] for s in sources})
         persistent = inc.get("persistence", {}).get("persistent", False)
 
+        loc = inc.get("location") or {"lat": 0.0, "lon": 0.0}
+        hab = assess_habitation(loc.get("lat", 0.0), loc.get("lon", 0.0), inc.get("context", []))
+        inc["habitation"] = hab
+
         if inc["state"] in ("RESOLVED", "FALSE_POSITIVE"):
             sev = 0
         elif inc["state"] == "VERIFIED_INCIDENT":
@@ -586,6 +619,13 @@ class IncidentEngine:
             sev = 2
         else:
             sev = 1
+
+        # Habitation-Aware Priority Escalation: populated zones / human & vehicle presence
+        # automatically raise severity floor when fire/smoke is active.
+        if sev > 0 and hab.get("is_habitated_zone"):
+            sev = max(sev, int(hab.get("severity_floor", 3)))
+            if "fire" in classes and hab.get("vision_summary", {}).get("humans", 0) > 0:
+                sev = max(sev, 4)
 
         inc["severity"] = sev
         inc["severity_label"] = SEVERITY[sev]
@@ -638,85 +678,130 @@ class AlertEngine:
         self._sent: Dict[str, float] = {}
 
     def _priority_for(self, inc: Dict[str, Any]) -> str:
-        return {0: "INFO", 1: "INFO", 2: "WARNING",
+        base = {0: "INFO", 1: "INFO", 2: "WARNING",
                 3: "HIGH", 4: "CRITICAL", 5: "CRITICAL"}[inc["severity"]]
+        hab = inc.get("habitation") or {}
+        if inc["severity"] > 0 and hab.get("is_habitated_zone"):
+            if hab.get("priority_tier") == "CRITICAL_HABITATED" or inc["severity"] >= 3:
+                return "CRITICAL"
+            if base in ("INFO", "WARNING"):
+                return "HIGH"
+        return base
 
     def _recipients_for(self, inc: Dict[str, Any]) -> List[Dict[str, Any]]:
         loc = inc.get("location") or {}
         lat = loc.get("lat", 0.0); lon = loc.get("lon", 0.0)
+        hab = inc.get("habitation") or {}
+        is_hab = bool(hab.get("is_habitated_zone"))
+        zone_tag = hab.get("nearest_zone_id") or f"near_{round(lat,2)}_{round(lon,2)}"
+
         out = [{"role": "CITIZEN",
-                "group": f"near_{round(lat,2)}_{round(lon,2)}",
-                "reason": "within_alert_radius"}]
-        if inc["severity"] >= 2:
+                "group": f"Habitated Zone ({zone_tag})" if is_hab else f"near_{round(lat,2)}_{round(lon,2)}",
+                "reason": "habitated_zone_evacuation_advisory" if is_hab else "within_alert_radius"}]
+        if is_hab or inc["severity"] >= 2:
+            out.append({"role": "SECURITY",
+                        "group": f"Perimeter Security ({zone_tag})",
+                        "reason": "habitated_zone_protection" if is_hab else "perimeter_patrol"})
             out.append({"role": "FOREST_OFFICIAL", "group": "North Region",
-                        "reason": "jurisdiction_match"})
-        if inc["severity"] >= 3:
+                        "reason": "habitated_zone_priority" if is_hab else "jurisdiction_match"})
+        if is_hab or inc["severity"] >= 3:
             out.append({"role": "EMERGENCY_OPERATOR", "group": "Dispatch-01",
-                        "reason": "escalation_policy"})
-            out.append({"role": "FIREFIGHTER", "group": "Sector-4",
-                        "reason": "response_assignment"})
-        if inc["severity"] >= 4:
+                        "reason": "habitated_zone_priority_escalation" if is_hab else "escalation_policy"})
+            out.append({"role": "FIREFIGHTER", "group": "Sector-4 Rapid Response",
+                        "reason": "habitated_life_safety_dispatch" if is_hab else "response_assignment"})
+        if inc["severity"] >= 4 or hab.get("priority_tier") == "CRITICAL_HABITATED":
             out.append({"role": "DISASTER_MANAGER", "group": "State-Cell",
-                        "reason": "verified_incident"})
+                        "reason": "critical_habitated_incident" if is_hab else "verified_incident"})
         return out
 
     @staticmethod
     def _context_summary(inc: Dict[str, Any]) -> str:
-        """One-line human-readable summary of context objects near the incident."""
-        ctx = inc.get("context", [])
-        if not ctx:
-            return "CONTEXT: none detected"
-        counts: Dict[str, int] = {}
-        for c in ctx:
-            cls = c.get("class")
-            if not cls:
-                continue
-            counts[cls] = counts.get(cls, 0) + 1
-        if not counts:
-            return "CONTEXT: none detected"
-        items = sorted(counts.items(), key=lambda kv: -kv[1])
-        return "CONTEXT: " + ", ".join(f"{v}× {k}" for k, v in items)
+        """One-line human-readable summary of YOLOv8n context objects near the incident."""
+        return format_context_line(inc.get("context", []))
 
     def _build_body(self, inc: Dict[str, Any], role: str) -> Dict[str, Any]:
         loc = inc.get("location") or {"lat": 0.0, "lon": 0.0}
         ctx_line = self._context_summary(inc)
+        hab = inc.get("habitation") or assess_habitation(
+            loc.get("lat", 0.0), loc.get("lon", 0.0), inc.get("context", [])
+        )
+        is_hab = bool(hab.get("is_habitated_zone"))
+        hab_reasons = "; ".join(hab.get("reasons", [])) or "No populated assets detected"
+        zone_label = hab.get("nearest_zone") or "Wildland Sector"
+        zone_dist = hab.get("nearest_zone_distance_m")
+        pop_risk = hab.get("estimated_population_at_risk", 0)
+        vs = hab.get("vision_summary") or {}
+
+        hab_block = (
+            f"HABITATION STATUS: {'⚠ HABITATED ZONE — PRIORITY ESCALATED' if is_hab else 'WILDLAND'}\n"
+            f"HABITATION SCORE: {hab.get('habitation_score', 0):.2f} ({hab.get('priority_tier', 'STANDARD')})\n"
+            f"NEAREST ZONE: {zone_label}"
+            + (f" ({zone_dist:.0f}m)" if zone_dist is not None else "")
+            + (f" | EST. POPULATION: ~{pop_risk}" if pop_risk else "")
+            + f"\n{ctx_line}\n"
+            f"RISK FACTORS: {hab_reasons}"
+        )
 
         if role == "CITIZEN":
+            title = (
+                f"🚨 URGENT: Wildfire / Smoke Near Populated Area ({zone_label})"
+                if is_hab else "⚠ Potential wildfire / smoke detected nearby"
+            )
+            citizen_ctx = (
+                f"\nDETECTED IN AREA: {vs.get('humans', 0)} person(s), "
+                f"{vs.get('vehicles', 0)} vehicle(s), "
+                f"{vs.get('domestic_animals', 0) + vs.get('wildlife', 0)} animal(s).\n"
+                if (vs.get("total_context", 0) > 0) else "\n"
+            )
             return {
-                "title": "⚠ Potential wildfire / smoke detected nearby",
-                "body": (f"A possible wildfire or smoke event has been detected "
-                         f"near your area.\n\n"
-                         f"STATUS: AI DETECTION — VERIFICATION PENDING\n\n"
+                "title": title,
+                "body": (f"A {'high-priority ' if is_hab else ''}wildfire or smoke event ({inc['primary_class'].upper()}) "
+                         f"has been detected near {zone_label}.\n"
+                         f"{citizen_ctx}\n"
+                         f"STATUS: {'PRIORITY HABITATED ALERT — PREPARE EVACUATION' if is_hab else 'AI DETECTION — VERIFICATION PENDING'}\n\n"
                          f"WHAT TO DO:\n"
-                         f"• Stay away from the affected area.\n"
-                         f"• Keep windows closed if smoke is present.\n"
-                         f"• Follow instructions from local authorities.\n"
-                         f"• Do not approach the fire to investigate.\n"
-                         f"• Keep emergency routes clear."),
+                         f"• Move away from the smoke/fire perimeter immediately.\n"
+                         f"• Keep emergency evacuation roads clear for fire & security vehicles.\n"
+                         f"• Assist elderly, children, and livestock/pets if evacuating.\n"
+                         f"• Keep windows closed if smoke is present and follow local security guidance."),
                 "actions": ["VIEW_MAP", "SAFETY_GUIDE", "IM_SAFE", "REPORT_INFORMATION"],
+                "location": loc,
+            }
+        if role == "SECURITY":
+            return {
+                "title": f"🛡 SECURITY PRIORITY DISPATCH — {inc['id']} ({'HABITATED' if is_hab else 'PERIMETER'})",
+                "body": (f"SECURITY & EVACUATION PERIMETER ALERT — {inc['id']}\n"
+                         f"LOCATION: {loc['lat']:.5f}, {loc['lon']:.5f}\n"
+                         f"SAINET SIGNAL: {inc['primary_class'].upper()} ({int(inc['confidence']*100)}%)\n"
+                         f"{hab_block}\n\n"
+                         f"REQUIRED ACTIONS:\n"
+                         f"• Cordon access roads and clear civilian traffic ({vs.get('vehicles', 0)} vehicle(s) detected).\n"
+                         f"• Assist evacuation of {vs.get('humans', 0)} detected person(s) / nearby residents.\n"
+                         f"• Coordinate corridor access for approaching fire units."),
+                "actions": ["ACKNOWLEDGE", "CLEAR_EVACUATION_ROUTE", "OPEN_INCIDENT_MAP"],
                 "location": loc,
             }
         if role in ("FIREFIGHTER", "FOREST_OFFICIAL", "EMERGENCY_OPERATOR",
                     "DISASTER_MANAGER", "ADMIN"):
+            prefix = "🚨 [HABITATED PRIORITY] " if is_hab else "🔥 "
             return {
-                "title": f"🔥 {inc['severity_label'].replace('_',' ')} — {inc['id']}",
+                "title": f"{prefix}{inc['severity_label'].replace('_',' ')} — {inc['id']}",
                 "body": (f"INCIDENT {inc['id']}\n"
                          f"STATUS: {inc['severity_label']}\n"
                          f"LOCATION: {loc['lat']:.5f}, {loc['lon']:.5f}\n"
-                         f"DETECTION: {inc['primary_class']}\n"
-                         f"CONFIDENCE: {int(inc['confidence']*100)}%\n"
+                         f"DETECTION (SAINet v11.1): {inc['primary_class']} ({int(inc['confidence']*100)}%)\n"
                          f"PERSISTENCE: {inc['persistence'].get('duration',0):.1f}s\n"
                          f"SOURCES: {len(inc['sources'])} "
                          f"(distinct {len({s['source_id'] for s in inc['sources']})})\n"
-                         f"{ctx_line}\n"
-                         f"\nFOLLOW YOUR AGENCY'S INCIDENT COMMAND PROCEDURES."),
+                         f"{hab_block}\n\n"
+                         f"FOLLOW YOUR AGENCY'S INCIDENT COMMAND PROCEDURES."),
                 "actions": ["ACKNOWLEDGE", "OPEN_RESPONSE_VIEW", "OPEN_INCIDENT_MAP"],
                 "location": loc,
             }
         return {
             "title": f"Incident update: {inc['id']}",
             "body": (f"State: {inc['state']}  Severity: {inc['severity_label']}\n"
-                     f"{ctx_line}"),
+                     f"{hab_block}"),
             "actions": ["OPEN"],
             "location": loc,
         }
@@ -735,6 +820,12 @@ class AlertEngine:
         for r in recipients:
             grouped[r["role"]].append(r)
 
+        loc = inc.get("location") or {"lat": 0.0, "lon": 0.0}
+        hab = inc.get("habitation") or assess_habitation(
+            loc.get("lat", 0.0), loc.get("lon", 0.0), inc.get("context", [])
+        )
+        ctx_summary = self._context_summary(inc)
+
         results = []
         for role, recs in grouped.items():
             content = self._build_body(inc, role)
@@ -749,6 +840,8 @@ class AlertEngine:
                 "body": content["body"],
                 "actions": content["actions"],
                 "created_at": _now_iso(),
+                "context_summary": ctx_summary,
+                "habitation_info": hab,
             }
             await broadcast("alert", alert)
             provider_results = await NOTIF_REGISTRY.dispatch(alert)
@@ -757,9 +850,11 @@ class AlertEngine:
                             "providers": provider_results})
             STATE.audit_log("alert_dispatched",
                             incident_id=inc["id"], role=role,
-                            priority=priority, reason=reason)
+                            priority=priority,
+                            habitated=hab.get("is_habitated_zone"),
+                            reason=reason)
 
-        return {"deduped": False, "priority": priority, "dispatches": results}
+        return {"deduped": False, "priority": priority, "habitation": hab, "dispatches": results}
 
 
 ALERT_ENGINE = AlertEngine()
@@ -798,12 +893,28 @@ async def escalation_loop(inc_id: str):
 # =========================================================
 # FastAPI
 # =========================================================
-app = FastAPI(title="Wildfire Intelligence Platform")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize Deforestation U-Net and Wildfire Spread ML ensemble on startup."""
+    try:
+        init_deforestation_model()
+    except Exception as e:
+        print(f"[Startup] Deforestation model skipped: {e}")
+    try:
+        SPREAD_MODELS.ensure_loaded()
+        print("[Startup] H-AETHER-CA Spread ML models (Random Forest + XGBoost) loaded.")
+    except Exception as e:
+        print(f"[Startup] Spread model error: {e}")
+    yield
+
+
+app = FastAPI(title="AETHER Wildfire, Habitation & Deforestation Intelligence Platform", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True,
     allow_methods=["*"], allow_headers=["*"],
 )
+app.include_router(deforestation_router)
 
 
 @app.get("/api/health")
@@ -812,10 +923,18 @@ async def health():
         "ok": True,
         "notification_mode": CONFIG["NOTIFICATION_MODE"],
         "model_loaded": DETECTOR.fire_model is not None,
+        "model_name": "Wildfire & Smoke Vision Detector (SAINet v11.1)",
         "model_classes": DETECTOR.fire_names,
         "context_model_loaded": DETECTOR.ctx_model is not None,
+        "context_model_name": "Habitation & Context Object Detector (YOLOv8n)",
         "context_class_count": len(DETECTOR.ctx_names) if DETECTOR.ctx_model else 0,
     }
+
+
+@app.get("/api/models")
+async def list_models():
+    """Returns human-readable catalog and disk status of all AI/ML models."""
+    return {"models": get_model_catalog_status()}
 
 
 @app.get("/api/config", response_model=ConfigResponse)
@@ -834,16 +953,28 @@ async def get_config():
 @app.post("/api/frame")
 async def ingest_frame(
     file: UploadFile = File(...),
-    lat: float = Form(0.0),
-    lon: float = Form(0.0),
+    lat: float = Form(19.0760),
+    lon: float = Form(72.8777),
     source_id: str = Form("CAMERA-001"),
 ):
     img_bytes = await file.read()
-    detections = DETECTOR.infer(img_bytes)
+    raw_detections = DETECTOR.infer(img_bytes)
+    now_iso = _now_iso()
+    detections: List[Dict[str, Any]] = []
+    for d in raw_detections:
+        enriched = {
+            **d,
+            "id": str(uuid.uuid4()),
+            "ts": now_iso,
+            "source_id": source_id,
+            "location": {"lat": lat, "lon": lon},
+        }
+        detections.append(enriched)
 
     # Split detections: incident signals vs. situational context.
     fire_smoke = [d for d in detections if d.get("source") == "sainet"]
     context    = [d for d in detections if d.get("source") == "context"]
+    habitation = assess_habitation(lat, lon, context)
 
     observations = EVENT_ENGINE.process(fire_smoke, source_id, lat, lon)
     incidents_touched = []
@@ -858,16 +989,20 @@ async def ingest_frame(
     # Broadcast everything so the overlay draws all boxes.
     if detections:
         await broadcast("detections", detections)
+    alert_dispatches = []
     for inc in incidents_touched:
         await broadcast("incident", inc)
-        await ALERT_ENGINE.dispatch_for(inc, reason="observation")
+        res = await ALERT_ENGINE.dispatch_for(inc, reason="observation")
+        alert_dispatches.append(res)
 
     STATE.save()
     return {
         "detections": detections,       # all boxes (fire/smoke + context)
         "observations": observations,   # fire/smoke only
-        "context": context,             # people/cars/etc. this frame
+        "context": context,             # people/cars/animals this frame
+        "habitation": habitation,       # populated zone assessment & priority boost
         "incidents": incidents_touched,
+        "alert_dispatches": alert_dispatches,
     }
 
 
@@ -1025,10 +1160,15 @@ async def run_simulation():
         source = "CAMERA-SIM-01"
 
         sim_context = [
-            {"class": "person", "confidence": 0.91,
+            {"id": str(uuid.uuid4()), "ts": _now_iso(), "source_id": source,
+             "class": "person", "confidence": 0.91,
              "bbox": [120.0, 90.0, 260.0, 420.0], "source": "context"},
-            {"class": "car", "confidence": 0.86,
+            {"id": str(uuid.uuid4()), "ts": _now_iso(), "source_id": source,
+             "class": "car", "confidence": 0.86,
              "bbox": [430.0, 200.0, 620.0, 380.0], "source": "context"},
+            {"id": str(uuid.uuid4()), "ts": _now_iso(), "source_id": source,
+             "class": "dog", "confidence": 0.78,
+             "bbox": [290.0, 310.0, 370.0, 420.0], "source": "context"},
         ]
 
         for i in range(6):
@@ -1038,6 +1178,7 @@ async def run_simulation():
                 "class": "smoke", "confidence": 0.82 + i*0.02,
                 "location": {"lat": lat, "lon": lon},
                 "bbox": [40.0, 40.0, 600.0, 440.0], "note": "simulation",
+                "source": "sainet",
             }
             STATE.detections.append(obs_det)
             EVENT_ENGINE._touch_persistence(source, "smoke")
@@ -1046,7 +1187,7 @@ async def run_simulation():
             inc["persistence"] = pers
             INCIDENT_ENGINE.recompute_severity(inc)
             inc["updated_at"] = _now_iso()
-            await broadcast("detections", [obs_det])
+            await broadcast("detections", [obs_det] + sim_context)
             await broadcast("incident", inc)
             if i == 2:
                 await ALERT_ENGINE.dispatch_for(inc, reason="simulation_early")
@@ -1062,11 +1203,12 @@ async def run_simulation():
             "class": "fire", "confidence": 0.79,
             "location": {"lat": lat + 0.002, "lon": lon + 0.001},
             "bbox": [80.0, 60.0, 560.0, 400.0], "note": "simulation corroboration",
+            "source": "sainet",
         }
         STATE.detections.append(obs2)
         inc = INCIDENT_ENGINE.ingest(obs2, context=sim_context)
         INCIDENT_ENGINE.recompute_severity(inc)
-        await broadcast("detections", [obs2])
+        await broadcast("detections", [obs2] + sim_context)
         await broadcast("incident", inc)
         await ALERT_ENGINE.dispatch_for(inc, reason="corroboration")
 
@@ -1080,6 +1222,7 @@ async def run_simulation():
 
 
 @app.post("/api/simulation/start")
+@app.post("/simulate")
 async def start_simulation():
     if STATE.simulation_task and not STATE.simulation_task.done():
         return {"status": "already_running"}
@@ -1092,6 +1235,78 @@ async def stop_simulation():
     if STATE.simulation_task:
         STATE.simulation_task.cancel()
     return {"status": "stopped"}
+
+
+# =========================================================
+# Habitated Zones & Wildfire Spread Propagation APIs
+# =========================================================
+@app.get("/api/habitation/zones")
+async def get_habitated_zones():
+    return {"zones": HABITATED_ZONES}
+
+
+@app.get("/api/spread/weather")
+async def get_spread_weather(lat: float = 18.5204, lon: float = 73.8567):
+    return await fetch_live_weather(lat, lon)
+
+
+@app.get("/api/spread/firms")
+async def get_spread_firms(
+    lat: float = 18.5204,
+    lon: float = 73.8567,
+    radius_km: float = 150.0,
+    map_key: Optional[str] = None,
+):
+    return await fetch_nasa_firms(lat, lon, radius_km=radius_km, firms_map_key=map_key)
+
+
+@app.get("/api/spread/metrics")
+async def get_spread_metrics():
+    SPREAD_MODELS.ensure_loaded()
+    return SPREAD_MODELS.metrics
+
+
+@app.post("/api/spread/retrain")
+async def retrain_spread_models():
+    metrics = train_and_save(force=True)
+    SPREAD_MODELS.rf = None
+    SPREAD_MODELS.xgb = None
+    SPREAD_MODELS.ensure_loaded()
+    return {"status": "retrained", "metrics": metrics}
+
+
+@app.post("/api/spread/predict")
+async def predict_wildfire_spread(body: SpreadPredictRequest):
+    weather = None
+    if body.use_live_weather:
+        weather = await fetch_live_weather(body.lat, body.lon)
+
+    temp = body.temperature_c if body.temperature_c is not None else (weather["temperature_c"] if weather else 35.0)
+    rh = body.relative_humidity_pct if body.relative_humidity_pct is not None else (weather["relative_humidity_pct"] if weather else 28.0)
+    wind_kmh = body.wind_speed_kmh if body.wind_speed_kmh is not None else (weather["wind_speed_kmh"] if weather else 22.0)
+    wind_dir = body.wind_direction_deg if body.wind_direction_deg is not None else (weather["wind_direction_deg"] if weather else 315.0)
+    fuel_m = body.fuel_moisture_pct if body.fuel_moisture_pct is not None else (weather["fuel_moisture_pct"] if weather else 8.5)
+    soil_m = body.soil_moisture_pct if body.soil_moisture_pct is not None else (weather["soil_moisture_pct"] if weather else 15.0)
+
+    result = simulate_spread_propagation(
+        lat=body.lat,
+        lon=body.lon,
+        temperature_c=temp,
+        relative_humidity_pct=rh,
+        wind_speed_kmh=wind_kmh,
+        wind_direction_deg=wind_dir,
+        fuel_moisture_pct=fuel_m,
+        soil_moisture_pct=soil_m,
+        slope_deg=body.slope_deg,
+        ndvi=body.ndvi,
+        canopy_cover_pct=body.canopy_cover_pct,
+        fuel_type_id=body.fuel_type_id,
+        firms_frp_mw=body.firms_frp_mw,
+        horizons_hours=body.horizons_hours,
+    )
+    if weather is not None:
+        result["weather_telemetry"] = weather
+    return result
 
 
 # =========================================================

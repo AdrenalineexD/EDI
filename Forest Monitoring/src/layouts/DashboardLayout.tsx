@@ -36,6 +36,7 @@ export const DashboardLayout: React.FC = () => {
     { name: 'Live Monitoring', path: '/live', icon: <Video className="w-4 h-4" /> },
     { name: 'Forest Map', path: '/map', icon: <Map className="w-4 h-4" /> },
     { name: 'Fire Intelligence', path: '/fire-intelligence', icon: <Flame className="w-4 h-4" /> },
+    { name: 'Spread Propagation', path: '/spread-propagation', icon: <Zap className="w-4 h-4" /> },
     { name: 'Deforestation', path: '/deforestation', icon: <TreePine className="w-4 h-4" /> },
     { name: 'IoT Sensors', path: '/sensors', icon: <Radio className="w-4 h-4" /> },
     { name: 'Alerts', path: '/alerts', icon: <AlertTriangle className="w-4 h-4" />, badge: alerts.filter(a => a.status === 'New').length },

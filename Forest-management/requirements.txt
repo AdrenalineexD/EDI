@@ -4,5 +4,12 @@ pydantic
 ultralytics
 opencv-python-headless
 numpy
+pandas
+pillow
+torch
+torchvision
+scikit-learn
+xgboost
+scipy
+httpx
 python-multipart
-
